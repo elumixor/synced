@@ -112,8 +112,16 @@ export class SyncedModel<Schema extends z.ZodObject = z.ZodObject, T extends Ide
     }
 
     switch (mutation.kind) {
-      case "update":
-        return store.update(userId, mutation.id, schema.partial().parse(mutation.patch) as Partial<T>);
+      case "update": {
+        const parsed = schema.partial().parse(mutation.patch) as Record<string, unknown>;
+        // A field's default fills in what the patch left out: only the fields it names are written.
+        const named = Object.fromEntries(
+          Object.keys(mutation.patch)
+            .filter((key) => key in parsed)
+            .map((key) => [key, parsed[key]]),
+        );
+        return store.update(userId, mutation.id, named as Partial<T>);
+      }
       case "delete":
         return store.remove(userId, mutation.id);
       case "action": {
