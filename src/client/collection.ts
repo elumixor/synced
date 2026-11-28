@@ -258,25 +258,38 @@ export class SyncedCollection<T extends Identified, A = ActionMap<T>> {
   }
 
   /** Takes in what a pull returned. Tombstones are kept: they're what makes a delete travel. */
-  absorb(changes: readonly Envelope<T>[], since: number) {
-    this.absorbLoaded(changes);
+  /** Takes in what a pull returned, and whether it held anything new. Tombstones are kept: they're what makes a delete travel. */
+  absorb(changes: readonly Envelope<T>[], since: number): boolean {
+    const changed = this.absorbLoaded(changes) || since > this.#since;
     this.#since = Math.max(this.#since, since);
     this.#ready.value = true;
+    return changed;
   }
 
-  /** Takes in records asked for whole. They say nothing about what else changed, so `since` stays. */
-  absorbLoaded(envelopes: readonly Envelope<T>[]) {
+  /**
+   * Takes in records asked for whole, and whether any was news. They say nothing about what else
+   * changed, so `since` stays.
+   */
+  absorbLoaded(envelopes: readonly Envelope<T>[]): boolean {
+    let changed = false;
     for (const envelope of envelopes) {
       // A server reading from a replica can answer with a row it wrote before the one already
       // held. Taking it would undo a change this client has already been told about — including
       // a delete, which would put the record back on screen.
       const held = this.#confirmed.get(envelope.id);
       if (held && held.updatedAt > envelope.updatedAt) continue;
-      this.#confirmed.set(
-        envelope.id,
-        held?.updatedAt === envelope.updatedAt ? this.#keepLoaded(held, envelope) : envelope,
-      );
+      const next = held?.updatedAt === envelope.updatedAt ? this.#keepLoaded(held, envelope) : envelope;
+      // The same write again (`since` is inclusive) is not news unless it brought lazy fields.
+      if (!held || held.updatedAt !== next.updatedAt || this.#loadedFields(held) !== this.#loadedFields(next))
+        changed = true;
+      this.#confirmed.set(envelope.id, next);
     }
+    return changed;
+  }
+
+  #loadedFields(envelope: Envelope<T>) {
+    const data = envelope.data as Record<string, unknown> | null;
+    return data ? this.lazy.filter((field) => field in data).length : -1;
   }
 
   /** The same write without its lazy fields says nothing new about them: the held values stay. */

@@ -64,6 +64,11 @@ export interface SyncRequest {
    * sends it gets whole records, as before.
    */
   readonly load?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * `false` asks only for `load`: no pull, so `changes` comes back empty and `since` as sent. What a
+   * client sends for a record a screen wants while its round trip is still out.
+   */
+  readonly pull?: false;
 }
 
 export interface SyncResponse {

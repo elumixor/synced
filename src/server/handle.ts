@@ -92,8 +92,8 @@ export class SyncServer {
     if (fresh.length > 0) await this.log.remember(userId, fresh);
 
     const changes: Record<string, readonly Envelope[]> = {};
-    const since: Record<string, number> = {};
-    for (const [name, model] of this.#models) {
+    const since: Record<string, number> = { ...request.since };
+    for (const [name, model] of request.pull === false ? [] : this.#models) {
       const from = request.since[name] ?? 0;
       const pulled = await model.pull(userId, from, request.load?.[name] !== undefined);
       changes[name] = pulled;

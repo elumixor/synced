@@ -166,6 +166,11 @@ plus a background batch of the records still missing them, until all are held â€
 offline still see every record, just not on the first frame. A client that never names lazy
 fields gets whole records, as before.
 
+Background batches hold up to `loadBatch` records (default 1000) and wait `loadDelayMs` (default
+1000 ms) between them, so they never compete with a first paint. A `load` called while a round trip
+is out does not wait for it: it goes at once in its own load-only request (`pull: false`), which
+the server answers without pulling changes. Only the models a round changed are persisted again.
+
 ## Tests
 
 `bun test` â€” 100% of lines and functions, enforced (`bunfig.toml`), so an untested branch fails

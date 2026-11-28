@@ -22,20 +22,39 @@ function lazySetup(count: number, options: { lazyClient?: boolean } = {}) {
   for (let i = 0; i < count; i++)
     store.put("u1", { id: `n${i}`, title: `Note ${i}`, body: `body ${i}`, pinned: false });
   const requests: SyncRequest[] = [];
+  let gate: Promise<void> = Promise.resolve();
+  let release = () => {};
+  const hold = () => {
+    gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    return () => release();
+  };
   const runtime = makeRuntime();
+  const memory = memoryStorage();
+  const writes: string[] = [];
+  const tracked = {
+    ...memory,
+    write: (key: string, value: string) => {
+      writes.push(key);
+      return memory.write(key, value);
+    },
+  };
   const client = syncedClient({
     models: { notes: model<Note>()(options.lazyClient === false ? {} : { lazy: ["body"] }) },
-    transport: (request) => {
+    transport: async (request) => {
       requests.push(request);
+      // A held pull waits to be let go; a load-only request never does.
+      if (request.pull !== false) await gate;
       return server.handle("u1", request);
     },
-    storage: memoryStorage(),
+    storage: tracked,
     newId: runtime.newId,
     random: runtime.random,
     schedule: runtime.schedule,
     prefix: "lazy",
   });
-  return { store, hidden, client, runtime, requests, notes: client.models.notes };
+  return { store, hidden, client, runtime, requests, writes, hold, notes: client.models.notes };
 }
 
 describe("lazy fields", () => {
@@ -80,6 +99,39 @@ describe("lazy fields", () => {
     for (let i = 0; i < 6; i++) await runtime.settle();
     expect(notes.all.every((note) => notes.loaded(note.id))).toBe(true);
     expect(notes.get("n599")?.body).toBe("body 599");
+  });
+
+  test("a record asked for while a round is out is fetched at once, not after that round", async () => {
+    const { client, notes, requests, hold } = lazySetup(3);
+    await client.sync();
+    const release = hold();
+    const slow = client.sync();
+    notes.load("n1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(requests).toHaveLength(3);
+    expect(requests[2]?.pull).toBe(false);
+    expect(requests[2]?.load).toEqual({ notes: ["n1"] });
+    expect(notes.loaded("n1")).toBe(true);
+    release();
+    await slow;
+  });
+
+  test("background batches are big and paced, so they don't crowd the first screen", async () => {
+    const { client, notes, runtime, requests } = lazySetup(600);
+    await client.sync();
+    expect(runtime.delays()).toEqual([1_000]);
+    await runtime.settle();
+    expect(requests[1]?.load?.notes).toHaveLength(600);
+    expect(notes.all.every((note) => notes.loaded(note.id))).toBe(true);
+  });
+
+  test("a round persists only the models it changed", async () => {
+    const { client, notes, writes } = lazySetup(1);
+    notes.load("n0");
+    await client.sync();
+    writes.length = 0;
+    await client.sync();
+    expect(writes.filter((key) => key.includes(":model:"))).toEqual([]);
   });
 
   test("a record the server never loads is not asked for again in the background", async () => {

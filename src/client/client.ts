@@ -52,6 +52,13 @@ export interface SyncedClientOptions<S extends ModelSpecs> {
   readonly schedule?: (run: () => void, ms: number) => void;
   readonly random?: () => number;
   readonly retry?: RetryOptions;
+  /** How many records' lazy fields one background round trip asks for. */
+  readonly loadBatch?: number;
+  /**
+   * How long to wait between background batches of lazy fields: each one is a response to absorb
+   * and a copy to store, which a screen that is still drawing should not have to share time with.
+   */
+  readonly loadDelayMs?: number;
   /** A write the server will never accept — the caller decides what the user is told. */
   readonly onRejected?: (rejected: RejectedMutation, mutation: Mutation | undefined) => void;
   readonly onError?: (error: unknown) => void;
@@ -59,8 +66,9 @@ export interface SyncedClientOptions<S extends ModelSpecs> {
 
 const DEFAULT_RETRY: Required<RetryOptions> = { baseMs: 1_000, maxMs: 30_000 };
 
-/** How many records' lazy fields one round trip asks for in the background. */
-const LOAD_BATCH = 250;
+/** The most records' lazy fields one request asks for — as many as a server takes per model. */
+const LOAD_BATCH = 1_000;
+const LOAD_DELAY_MS = 1_000;
 
 /**
  * The queue of writes that haven't been acknowledged, and the one loop that drains it.
@@ -137,7 +145,9 @@ export class SyncedClient<S extends ModelSpecs> {
       pending: (model) => this.#queue.filter((mutation) => mutation.model === model),
       load: (model, id) => {
         this.#idsIn(this.#wanted, model).add(id);
-        void this.sync();
+        // A round already out would only carry it in the next one: it goes now, on its own.
+        if (this.#inflight) void this.#loadNow();
+        else void this.sync();
       },
       newId: this.#newId,
     };
@@ -310,13 +320,15 @@ export class SyncedClient<S extends ModelSpecs> {
           this.#wanted.get(name)?.delete(id);
         }
       }
-      this.#accept(response, sending);
+      const changed = this.#accept(response, sending);
       this.#failures = 0;
       this.#error.value = null;
-      await this.#persist();
-      if (this.#dirtyAgain || this.#queue.length > 0 || this.#loadOwed()) {
+      await this.#persist(changed);
+      if (this.#dirtyAgain || this.#queue.length > 0 || this.#wantedCount() > 0) {
         this.#dirtyAgain = false;
         this.#schedule(() => void this.sync(), 0);
+      } else if (this.#loadOwed()) {
+        this.#schedule(() => void this.sync(), this.options.loadDelayMs ?? LOAD_DELAY_MS);
       }
     } catch (e) {
       if (epoch !== this.#epoch) return;
@@ -326,6 +338,44 @@ export class SyncedClient<S extends ModelSpecs> {
     } finally {
       this.#syncing.value = false;
     }
+  }
+
+  /**
+   * What screens asked for while a round was out, fetched on its own request: no writes and no
+   * pull, so it can't race the round in flight over the queue or `since`. A failure hands the ids
+   * back to the next round.
+   */
+  async #loadNow() {
+    const load: Record<string, string[]> = {};
+    for (const [name, ids] of this.#wanted) if (ids.size > 0) load[name] = [...ids];
+    if (Object.keys(load).length === 0) return;
+    for (const name of Object.keys(load)) this.#wanted.get(name)?.clear();
+    const epoch = this.#epoch;
+    try {
+      const since = Object.fromEntries(this.#names.map((name) => [name, this.#collections[name].since]));
+      const response = await this.options.transport({ since, mutations: [], load, pull: false });
+      if (epoch !== this.#epoch) return;
+      for (const [name, ids] of Object.entries(load)) for (const id of ids) this.#idsIn(this.#asked, name).add(id);
+      const changed: string[] = [];
+      for (const [name, envelopes] of Object.entries(response.loaded ?? {})) {
+        const collection = this.#collections[name];
+        if (!collection?.absorbLoaded(envelopes)) continue;
+        collection.refresh();
+        changed.push(name);
+      }
+      await this.#persist(changed);
+    } catch (e) {
+      if (epoch !== this.#epoch) return;
+      for (const [name, ids] of Object.entries(load)) for (const id of ids) this.#idsIn(this.#wanted, name).add(id);
+      this.options.onError?.(e);
+      void this.sync();
+    }
+  }
+
+  #wantedCount() {
+    let count = 0;
+    for (const ids of this.#wanted.values()) count += ids.size;
+    return count;
   }
 
   /**
@@ -340,7 +390,8 @@ export class SyncedClient<S extends ModelSpecs> {
     for (const name of lazy) {
       const wanted = [...(this.#wanted.get(name) ?? [])];
       const skip = new Set([...this.#idsIn(this.#asked, name), ...wanted]);
-      load[name] = [...wanted, ...this.#collections[name].missing(Math.max(0, LOAD_BATCH - wanted.length), skip)];
+      const batch = this.options.loadBatch ?? LOAD_BATCH;
+      load[name] = [...wanted, ...this.#collections[name].missing(Math.max(0, batch - wanted.length), skip)];
     }
     return load;
   }
@@ -366,19 +417,22 @@ export class SyncedClient<S extends ModelSpecs> {
    * durably applied or will never apply. Both are dropped from the queue — a rejected write that
    * stayed would be replayed over every future response, and the row would never come right.
    */
-  #accept(response: SyncResponse, sent: readonly Mutation[]) {
+  #accept(response: SyncResponse, sent: readonly Mutation[]): string[] {
+    const changed: string[] = [];
     for (const name of this.#names) {
       const collection = this.#collections[name];
-      collection.absorb(response.changes[name] ?? [], response.since[name] ?? collection.since);
-      collection.absorbLoaded(response.loaded?.[name] ?? []);
+      const pulled = collection.absorb(response.changes[name] ?? [], response.since[name] ?? collection.since);
+      if (collection.absorbLoaded(response.loaded?.[name] ?? []) || pulled) changed.push(name);
     }
     const settled = new Set([...response.applied, ...response.rejected.map((r) => r.mutationId)]);
     this.#queue = this.#queue.filter((mutation) => !settled.has(mutation.mutationId));
     this.#pending.value = this.#queue.length;
     this.#refresh();
-    if (!this.options.onRejected) return;
-    const bySentId = new Map(sent.map((mutation) => [mutation.mutationId, mutation]));
-    for (const rejected of response.rejected) this.options.onRejected(rejected, bySentId.get(rejected.mutationId));
+    if (this.options.onRejected) {
+      const bySentId = new Map(sent.map((mutation) => [mutation.mutationId, mutation]));
+      for (const rejected of response.rejected) this.options.onRejected(rejected, bySentId.get(rejected.mutationId));
+    }
+    return changed;
   }
 
   /** The one path every write takes: undo step first, then queue, then screen, then server. */
@@ -477,9 +531,10 @@ export class SyncedClient<S extends ModelSpecs> {
     this.#pending.value = this.#queue.length;
   }
 
-  async #persist() {
+  /** Stores the models named — a round that changed nothing in a model doesn't write it again. */
+  async #persist(names: readonly string[] = this.#names) {
     await Promise.all([
-      ...this.#names.map((name) =>
+      ...names.map((name) =>
         this.#storage.write(this.#modelKey(name), JSON.stringify(this.#collections[name].snapshot())),
       ),
       this.#persistQueue(),
