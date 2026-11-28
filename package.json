@@ -1,6 +1,6 @@
 {
   "name": "@elumixor/synced",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Optimistic writes with one queue: local-first records, retries, reconciliation and undo, over any backend",
   "keywords": [
     "optimistic",
