@@ -7,13 +7,14 @@ export type {
   SyncRequest,
   SyncResponse,
 } from "../protocol";
-export { type MutationLog, mutationSchema, SyncServer, sinceSchema } from "./handle";
+export { loadSchema, type MutationLog, mutationSchema, SyncServer, sinceSchema } from "./handle";
 export {
   type ActionHandler,
   type ActionHandlers,
   type AnySyncedModel,
   action,
   type ErasedActionHandler,
+  type LazyFields,
   RejectedError,
   SyncedModel,
   type SyncedModelOptions,

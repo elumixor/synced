@@ -32,6 +32,12 @@ export interface ModelSpec<T extends Identified, A = ActionMap<T>> {
   /** Server order — the order the pull returned — by default. */
   compare?(a: T, b: T): number;
   readonly actions?: A;
+  /**
+   * Fields too heavy for a first pull, which the server leaves out until asked — a page's body.
+   * `loaded` says whether a record has them; `load` asks for one now, and the rest arrive in the
+   * background, a batch per round trip.
+   */
+  readonly lazy?: readonly (keyof T & string)[];
   /** Never assigned: it's how the client reads a model's record type back out of its spec. */
   readonly record?: T;
 }
@@ -53,6 +59,7 @@ export interface AnyModelSpec {
       }
     >
   >;
+  readonly lazy?: readonly string[];
   readonly record?: Identified;
 }
 
@@ -71,6 +78,8 @@ export function model<T extends Identified>() {
 /** What a collection needs from the client that owns the queue every model writes into. */
 export interface CollectionHost {
   apply(intent: Intent): void;
+  /** Asks for one record's lazy fields in the next round trip. */
+  load(model: string, id: string): void;
   pending(model: string): readonly Intent[];
   newId(): string;
 }
@@ -165,6 +174,41 @@ export class SyncedCollection<T extends Identified, A = ActionMap<T>> {
     });
   }
 
+  /** The fields this model loads lazily; empty when it loads every record whole. */
+  get lazy(): readonly string[] {
+    return this.spec.lazy ?? [];
+  }
+
+  /**
+   * Whether the record on screen carries its lazy fields. Always true for a model without any, and
+   * for a record only this device knows yet: it was written whole.
+   */
+  loaded(id: string): boolean {
+    const record = this.#find(id);
+    if (!record) return false;
+    if (!this.#confirmed.get(id)?.data) return true;
+    return this.lazy.every((field) => field in record);
+  }
+
+  /** Asks for the record's lazy fields first thing in the next round trip, unless it has them already. */
+  load(id: string) {
+    if (this.lazy.length === 0 || this.loaded(id)) return;
+    this.host.load(this.name, id);
+  }
+
+  /** Up to `limit` held records still without their lazy fields, `skip` aside. */
+  missing(limit: number, skip: ReadonlySet<string>): string[] {
+    const ids: string[] = [];
+    if (this.lazy.length === 0) return ids;
+    for (const envelope of this.#confirmed.values()) {
+      if (ids.length >= limit) break;
+      const data = envelope.data as Record<string, unknown> | null;
+      if (envelope.deleted || !data || skip.has(envelope.id)) continue;
+      if (this.lazy.some((field) => !(field in data))) ids.push(envelope.id);
+    }
+    return ids;
+  }
+
   /** On screen before the request that carries it is even built. Its id is final from here on. */
   create(data: Omit<T, "id"> & Partial<Identified>): T {
     const record = { ...data, id: data.id ?? this.host.newId() } as T;
@@ -215,16 +259,36 @@ export class SyncedCollection<T extends Identified, A = ActionMap<T>> {
 
   /** Takes in what a pull returned. Tombstones are kept: they're what makes a delete travel. */
   absorb(changes: readonly Envelope<T>[], since: number) {
-    for (const envelope of changes) {
+    this.absorbLoaded(changes);
+    this.#since = Math.max(this.#since, since);
+    this.#ready.value = true;
+  }
+
+  /** Takes in records asked for whole. They say nothing about what else changed, so `since` stays. */
+  absorbLoaded(envelopes: readonly Envelope<T>[]) {
+    for (const envelope of envelopes) {
       // A server reading from a replica can answer with a row it wrote before the one already
       // held. Taking it would undo a change this client has already been told about — including
       // a delete, which would put the record back on screen.
       const held = this.#confirmed.get(envelope.id);
       if (held && held.updatedAt > envelope.updatedAt) continue;
-      this.#confirmed.set(envelope.id, envelope);
+      this.#confirmed.set(
+        envelope.id,
+        held?.updatedAt === envelope.updatedAt ? this.#keepLoaded(held, envelope) : envelope,
+      );
     }
-    this.#since = Math.max(this.#since, since);
-    this.#ready.value = true;
+  }
+
+  /** The same write without its lazy fields says nothing new about them: the held values stay. */
+  #keepLoaded(held: Envelope<T>, next: Envelope<T>): Envelope<T> {
+    const before = held.data as Record<string, unknown> | null;
+    const after = next.data as Record<string, unknown> | null;
+    if (!before || !after) return next;
+    const absent = this.lazy.filter((field) => field in before && !(field in after));
+    if (absent.length === 0) return next;
+    const data = { ...after };
+    for (const field of absent) data[field] = before[field];
+    return { ...next, data: data as unknown as T };
   }
 
   /**

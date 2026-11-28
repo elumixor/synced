@@ -44,6 +44,9 @@ export const mutationSchema = z.discriminatedUnion("kind", [
 /** How fresh each model's copy is, by model name. */
 export const sinceSchema = z.record(z.string(), z.number());
 
+/** Which records' lazy fields the client wants, by model name. */
+export const loadSchema = z.record(z.string(), z.array(z.string()).max(1_000));
+
 /**
  * The server half of one round trip: apply what the client did, then say what changed.
  *
@@ -92,11 +95,18 @@ export class SyncServer {
     const since: Record<string, number> = {};
     for (const [name, model] of this.#models) {
       const from = request.since[name] ?? 0;
-      const pulled = await model.pull(userId, from);
+      const pulled = await model.pull(userId, from, request.load?.[name] !== undefined);
       changes[name] = pulled;
       since[name] = pulled.reduce((newest, envelope) => Math.max(newest, envelope.updatedAt), from);
     }
-    return { changes, since, applied, rejected };
+    if (!request.load) return { changes, since, applied, rejected };
+
+    const loaded: Record<string, readonly Envelope[]> = {};
+    for (const [name, ids] of Object.entries(request.load)) {
+      const model = this.#models.get(name);
+      if (model && ids.length > 0) loaded[name] = await model.load(userId, ids);
+    }
+    return { changes, since, applied, rejected, loaded };
   }
 
   #apply(userId: string, mutation: Mutation) {

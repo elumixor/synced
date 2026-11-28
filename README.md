@@ -147,6 +147,25 @@ answers with everything that changed. A write it will never accept comes back na
 and the rest of the batch still lands. A write that failed for a reason a retry could fix isn't
 rejected — it throws, and the client tries the whole request again with its queue intact.
 
+### Lazy fields
+
+A field too heavy for a first pull — a page's body — can stay on the server until it is needed.
+The server model names it and says how to load records whole; the client spec names it too.
+
+```ts
+const pages = syncedModel({ name: "pages", schema, store, lazy: { fields: ["body"], load: loadPages } });
+const pagesSpec = model<Page>()({ lazy: ["body"] });
+
+pages.load(id);      // whole in the next round trip
+pages.loaded(id);    // false until then: don't draw an editor over a missing body
+```
+
+A client that loads lazy fields gets its first pull of the model without them (the store's `pull`
+is told which fields it may skip). Then each round trip asks for what screens called `load` on,
+plus a background batch of the records still missing them, until all are held — so search and
+offline still see every record, just not on the first frame. A client that never names lazy
+fields gets whole records, as before.
+
 ## Tests
 
 `bun test` — 100% of lines and functions, enforced (`bunfig.toml`), so an untested branch fails

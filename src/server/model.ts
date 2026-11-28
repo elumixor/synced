@@ -13,8 +13,12 @@ import type { Envelope, Identified, Mutation } from "../protocol";
  * stamp is the only thing the client compares against, so it has to come from whatever wrote it.
  */
 export interface SyncedStore<T extends Identified> {
-  /** Everything written at or after `since`, tombstones included, oldest first. */
-  pull(userId: string, since: number): Promise<readonly Envelope<T>[]>;
+  /**
+   * Everything written at or after `since`, tombstones included, oldest first. `omit` names the
+   * model's lazy fields when this pull leaves them out: a store may skip reading them, and whatever
+   * it returns for them is dropped anyway.
+   */
+  pull(userId: string, since: number, omit?: readonly (keyof T & string)[]): Promise<readonly Envelope<T>[]>;
   /** One record as it stands, or null if this user has none by that id. */
   read(userId: string, id: string): Promise<T | null>;
   /**
@@ -64,8 +68,21 @@ export class RejectedError extends Error {
 /** A model as the sync loop sees it, once it has stopped caring what kind of record it holds. */
 export interface AnySyncedModel {
   readonly name: string;
-  pull(userId: string, since: number): Promise<readonly Envelope[]>;
+  /** `lazy` = the client loads lazy fields on demand, so a first pull leaves them out. */
+  pull(userId: string, since: number, lazy?: boolean): Promise<readonly Envelope[]>;
+  /** The records `ids` names, whole; none for a model without lazy fields. */
+  load(userId: string, ids: readonly string[]): Promise<readonly Envelope[]>;
   apply(userId: string, mutation: Mutation): Promise<Envelope>;
+}
+
+/**
+ * Fields too heavy for a first pull — a page's body, a message's text. A client that says it loads
+ * them gets its first copy of the model without them, then asks for the records it needs whole.
+ */
+export interface LazyFields<T extends Identified> {
+  readonly fields: readonly (keyof T & string)[];
+  /** The records by these ids this user can read, whole. One they can't read is left out. */
+  load(userId: string, ids: readonly string[]): Promise<readonly Envelope<T>[]>;
 }
 
 export interface SyncedModelOptions<Schema extends z.ZodObject, T extends Identified> {
@@ -76,6 +93,7 @@ export interface SyncedModelOptions<Schema extends z.ZodObject, T extends Identi
   readonly actions?: ActionHandlers<T>;
   /** Rejects writes to rows the server manages itself — the buffer category, say. */
   readonly writable?: (record: T) => boolean;
+  readonly lazy?: LazyFields<T>;
 }
 
 /**
@@ -92,8 +110,20 @@ export class SyncedModel<Schema extends z.ZodObject = z.ZodObject, T extends Ide
     return this.options.name;
   }
 
-  pull(userId: string, since: number) {
-    return this.options.store.pull(userId, since);
+  pull(userId: string, since: number, lazy = false): Promise<readonly Envelope<T>[]> {
+    const fields = lazy && since === 0 ? this.options.lazy?.fields : undefined;
+    if (!fields) return this.options.store.pull(userId, since);
+    return this.options.store
+      .pull(userId, since, fields)
+      .then((pulled) =>
+        pulled.map((envelope) => (envelope.data ? { ...envelope, data: without(envelope.data, fields) } : envelope)),
+      );
+  }
+
+  async load(userId: string, ids: readonly string[]): Promise<readonly Envelope<T>[]> {
+    const { lazy } = this.options;
+    if (!lazy || ids.length === 0) return [];
+    return lazy.load(userId, ids);
   }
 
   async apply(userId: string, mutation: Mutation): Promise<Envelope<T>> {
@@ -131,6 +161,13 @@ export class SyncedModel<Schema extends z.ZodObject = z.ZodObject, T extends Ide
       }
     }
   }
+}
+
+/** `record` with `fields` gone as keys, not set to undefined: an absent key is how the client tells "not loaded". */
+function without<T extends Identified>(record: T, fields: readonly string[]): T {
+  const copy = { ...record } as Record<string, unknown>;
+  for (const field of fields) delete copy[field];
+  return copy as T;
 }
 
 export function syncedModel<Schema extends z.ZodObject>(

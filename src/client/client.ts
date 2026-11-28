@@ -59,6 +59,9 @@ export interface SyncedClientOptions<S extends ModelSpecs> {
 
 const DEFAULT_RETRY: Required<RetryOptions> = { baseMs: 1_000, maxMs: 30_000 };
 
+/** How many records' lazy fields one round trip asks for in the background. */
+const LOAD_BATCH = 250;
+
 /**
  * The queue of writes that haven't been acknowledged, and the one loop that drains it.
  *
@@ -108,6 +111,13 @@ export class SyncedClient<S extends ModelSpecs> {
   #replaying = false;
   /** How many `untracked` calls are open: their writes are synced but never undo steps. */
   #untracked = 0;
+  /** Per model, records a screen asked to load: sent first in the next round, whatever was asked before. */
+  #wanted = new Map<string, Set<string>>();
+  /**
+   * Per model, records already asked for this session. One the server never answers (no longer
+   * readable) is not asked for again in the background, or every round would carry it forever.
+   */
+  #asked = new Map<string, Set<string>>();
 
   constructor(private readonly options: SyncedClientOptions<S>) {
     const signals = options.signals ?? plainSignals;
@@ -125,6 +135,10 @@ export class SyncedClient<S extends ModelSpecs> {
     const host: CollectionHost = {
       apply: (intent) => this.#apply(intent),
       pending: (model) => this.#queue.filter((mutation) => mutation.model === model),
+      load: (model, id) => {
+        this.#idsIn(this.#wanted, model).add(id);
+        void this.sync();
+      },
       newId: this.#newId,
     };
     const collections: Record<string, AnyCollection> = {};
@@ -262,6 +276,8 @@ export class SyncedClient<S extends ModelSpecs> {
     this.#error.value = null;
     this.#epoch += 1;
     this.#firstSync = null;
+    this.#wanted = new Map();
+    this.#asked = new Map();
     this.history.clear();
     for (const name of this.#names) this.#collections[name].clear();
     // Everything under this prefix, not just the models configured right now: a model dropped
@@ -280,14 +296,25 @@ export class SyncedClient<S extends ModelSpecs> {
     this.#queue = this.#queue.map((mutation) => (mutation.sent ? mutation : { ...mutation, sent: true }));
     try {
       const since = Object.fromEntries(this.#names.map((name) => [name, this.#collections[name].since]));
-      const response = await this.options.transport({ since, mutations: sending.map(onTheWire) });
+      const load = this.#toLoad();
+      const response = await this.options.transport({
+        since,
+        mutations: sending.map(onTheWire),
+        ...(load ? { load } : {}),
+      });
       // Signed out while this was in flight: these records belong to an account that has gone.
       if (epoch !== this.#epoch) return;
+      for (const [name, ids] of Object.entries(load ?? {})) {
+        for (const id of ids) {
+          this.#idsIn(this.#asked, name).add(id);
+          this.#wanted.get(name)?.delete(id);
+        }
+      }
       this.#accept(response, sending);
       this.#failures = 0;
       this.#error.value = null;
       await this.#persist();
-      if (this.#dirtyAgain || this.#queue.length > 0) {
+      if (this.#dirtyAgain || this.#queue.length > 0 || this.#loadOwed()) {
         this.#dirtyAgain = false;
         this.#schedule(() => void this.sync(), 0);
       }
@@ -302,6 +329,39 @@ export class SyncedClient<S extends ModelSpecs> {
   }
 
   /**
+   * Per lazy model, what this round asks for: what screens want, then a background batch of held
+   * records still missing their lazy fields. Sent even empty — that is what tells the server this
+   * client loads them, so a first pull leaves them out. Undefined when no model has lazy fields.
+   */
+  #toLoad(): Record<string, string[]> | undefined {
+    const lazy = this.#names.filter((name) => this.#collections[name].lazy.length > 0);
+    if (lazy.length === 0) return undefined;
+    const load: Record<string, string[]> = {};
+    for (const name of lazy) {
+      const wanted = [...(this.#wanted.get(name) ?? [])];
+      const skip = new Set([...this.#idsIn(this.#asked, name), ...wanted]);
+      load[name] = [...wanted, ...this.#collections[name].missing(Math.max(0, LOAD_BATCH - wanted.length), skip)];
+    }
+    return load;
+  }
+
+  /** Whether a lazy model still holds records missing their fields that nobody has asked for yet. */
+  #loadOwed() {
+    return this.#names.some((name) => {
+      const collection = this.#collections[name];
+      return (
+        (this.#wanted.get(name)?.size ?? 0) > 0 || collection.missing(1, this.#idsIn(this.#asked, name)).length > 0
+      );
+    });
+  }
+
+  #idsIn(map: Map<string, Set<string>>, model: string) {
+    const ids = map.get(model) ?? new Set<string>();
+    map.set(model, ids);
+    return ids;
+  }
+
+  /**
    * The server's answer, taken in one piece: what it now holds, and which of our writes it has
    * durably applied or will never apply. Both are dropped from the queue — a rejected write that
    * stayed would be replayed over every future response, and the row would never come right.
@@ -310,6 +370,7 @@ export class SyncedClient<S extends ModelSpecs> {
     for (const name of this.#names) {
       const collection = this.#collections[name];
       collection.absorb(response.changes[name] ?? [], response.since[name] ?? collection.since);
+      collection.absorbLoaded(response.loaded?.[name] ?? []);
     }
     const settled = new Set([...response.applied, ...response.rejected.map((r) => r.mutationId)]);
     this.#queue = this.#queue.filter((mutation) => !settled.has(mutation.mutationId));

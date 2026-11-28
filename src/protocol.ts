@@ -58,6 +58,12 @@ export interface SyncRequest {
   /** Per model, the newest `updatedAt` this client already holds. Absent model = never synced. */
   readonly since: Readonly<Record<string, number>>;
   readonly mutations: readonly Mutation[];
+  /**
+   * Per model, the records whose lazy fields this client wants. Sent, even empty, only by a client
+   * that loads lazy fields: its first pull of a model then leaves them out. A client that never
+   * sends it gets whole records, as before.
+   */
+  readonly load?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface SyncResponse {
@@ -69,6 +75,8 @@ export interface SyncResponse {
   readonly applied: readonly string[];
   /** Mutations the server will never apply. The client drops them and shows the reason. */
   readonly rejected: readonly RejectedMutation[];
+  /** Per model, the records `load` asked for, whole. One the caller can no longer read is left out. */
+  readonly loaded?: Readonly<Record<string, readonly Envelope[]>>;
 }
 
 export interface RejectedMutation {
