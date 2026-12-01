@@ -70,6 +70,8 @@ export interface AnySyncedModel {
   readonly name: string;
   /** `lazy` = the client loads lazy fields on demand, so a first pull leaves them out. */
   pull(userId: string, since: number, lazy?: boolean): Promise<readonly Envelope[]>;
+  /** Fields whose values many records repeat: sent once per response to a client that puts them back. */
+  readonly shared: readonly string[];
   /** The records `ids` names, whole; none for a model without lazy fields. */
   load(userId: string, ids: readonly string[]): Promise<readonly Envelope[]>;
   apply(userId: string, mutation: Mutation): Promise<Envelope>;
@@ -94,6 +96,11 @@ export interface SyncedModelOptions<Schema extends z.ZodObject, T extends Identi
   /** Rejects writes to rows the server manages itself — the buffer category, say. */
   readonly writable?: (record: T) => boolean;
   readonly lazy?: LazyFields<T>;
+  /**
+   * Fields whose values many records repeat — a schema every record of one kind carries. A client
+   * that says it puts them back gets each value once per response (`shareValues`).
+   */
+  readonly shared?: readonly (keyof T & string)[];
 }
 
 /**
@@ -108,6 +115,10 @@ export class SyncedModel<Schema extends z.ZodObject = z.ZodObject, T extends Ide
 
   get name() {
     return this.options.name;
+  }
+
+  get shared(): readonly string[] {
+    return this.options.shared ?? [];
   }
 
   pull(userId: string, since: number, lazy = false): Promise<readonly Envelope<T>[]> {

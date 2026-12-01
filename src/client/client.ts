@@ -1,4 +1,13 @@
-import type { Identified, Intent, Mutation, RejectedMutation, SyncRequest, SyncResponse } from "../protocol";
+import {
+  type Envelope,
+  expandValues,
+  type Identified,
+  type Intent,
+  type Mutation,
+  type RejectedMutation,
+  type SyncRequest,
+  type SyncResponse,
+} from "../protocol";
 import {
   type ActionMap,
   type ActionsOf,
@@ -14,6 +23,21 @@ import { plainSignals, type Signals } from "./signals";
 import { memoryStorage, type SyncedStorage } from "./storage";
 
 export type SyncTransport = (request: SyncRequest) => Promise<SyncResponse>;
+
+/** The response with every value it sent once (`shared`) put back into each record holding it. */
+function whole(response: SyncResponse): SyncResponse {
+  if (!response.shared) return response;
+  const expand = (models: Readonly<Record<string, readonly Envelope[]>>) =>
+    Object.fromEntries(
+      Object.entries(models).map(([name, envelopes]) => [name, expandValues(envelopes, response.shared)]),
+    );
+  const { shared: _, ...rest } = response;
+  return {
+    ...rest,
+    changes: expand(response.changes),
+    ...(response.loaded ? { loaded: expand(response.loaded) } : {}),
+  };
+}
 
 /** Every model this client syncs, named the way the screens and the server both name it. */
 export type ModelSpecs = Readonly<Record<string, AnyModelSpec>>;
@@ -307,11 +331,14 @@ export class SyncedClient<S extends ModelSpecs> {
     try {
       const since = Object.fromEntries(this.#names.map((name) => [name, this.#collections[name].since]));
       const load = this.#toLoad();
-      const response = await this.options.transport({
-        since,
-        mutations: sending.map(onTheWire),
-        ...(load ? { load } : {}),
-      });
+      const response = whole(
+        await this.options.transport({
+          since,
+          mutations: sending.map(onTheWire),
+          ...(load ? { load } : {}),
+          shared: true,
+        }),
+      );
       // Signed out while this was in flight: these records belong to an account that has gone.
       if (epoch !== this.#epoch) return;
       for (const [name, ids] of Object.entries(load ?? {})) {
@@ -353,7 +380,7 @@ export class SyncedClient<S extends ModelSpecs> {
     const epoch = this.#epoch;
     try {
       const since = Object.fromEntries(this.#names.map((name) => [name, this.#collections[name].since]));
-      const response = await this.options.transport({ since, mutations: [], load, pull: false });
+      const response = whole(await this.options.transport({ since, mutations: [], load, pull: false, shared: true }));
       if (epoch !== this.#epoch) return;
       for (const [name, ids] of Object.entries(load)) for (const id of ids) this.#idsIn(this.#asked, name).add(id);
       const changed: string[] = [];

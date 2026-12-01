@@ -1,5 +1,12 @@
 import { z } from "zod";
-import type { Envelope, Mutation, RejectedMutation, SyncRequest, SyncResponse } from "../protocol";
+import {
+  type Envelope,
+  type Mutation,
+  type RejectedMutation,
+  type SyncRequest,
+  type SyncResponse,
+  shareValues,
+} from "../protocol";
 import { type AnySyncedModel, RejectedError } from "./model";
 
 /**
@@ -99,14 +106,35 @@ export class SyncServer {
       changes[name] = pulled;
       since[name] = pulled.reduce((newest, envelope) => Math.max(newest, envelope.updatedAt), from);
     }
-    if (!request.load) return { changes, since, applied, rejected };
+    if (!request.load) return this.#share(request, { changes, since, applied, rejected });
 
     const loaded: Record<string, readonly Envelope[]> = {};
     for (const [name, ids] of Object.entries(request.load)) {
       const model = this.#models.get(name);
       if (model && ids.length > 0) loaded[name] = await model.load(userId, ids);
     }
-    return { changes, since, applied, rejected, loaded };
+    return this.#share(request, { changes, since, applied, rejected, loaded });
+  }
+
+  /** The response with its models' shared fields sent once, when the client puts them back. */
+  #share(request: SyncRequest, response: SyncResponse): SyncResponse {
+    if (!request.shared) return response;
+    const parts = [
+      ...Object.entries(response.changes).map(([name, envelopes]) => ({ name, envelopes, loaded: false })),
+      ...Object.entries(response.loaded ?? {}).map(([name, envelopes]) => ({ name, envelopes, loaded: true })),
+    ].filter((part) => (this.#models.get(part.name)?.shared.length ?? 0) > 0);
+    if (parts.length === 0) return response;
+    const { groups, shared } = shareValues(
+      parts.map((part) => ({ envelopes: part.envelopes, fields: this.#models.get(part.name)?.shared ?? [] })),
+    );
+    if (shared.length === 0) return response;
+    const changes = { ...response.changes };
+    const loaded = response.loaded ? { ...response.loaded } : undefined;
+    parts.forEach((part, i) => {
+      if (part.loaded && loaded) loaded[part.name] = groups[i] ?? [];
+      else changes[part.name] = groups[i] ?? [];
+    });
+    return { ...response, changes, ...(loaded ? { loaded } : {}), shared };
   }
 
   #apply(userId: string, mutation: Mutation) {

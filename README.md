@@ -171,6 +171,21 @@ Background batches hold up to `loadBatch` records (default 1000) and wait `loadD
 is out does not wait for it: it goes at once in its own load-only request (`pull: false`), which
 the server answers without pulling changes. Only the models a round changed are persisted again.
 
+### Shared fields
+
+A field many records repeat — the schema every page of one kind carries — can cross the wire once
+per response. The server model names it; the client needs nothing.
+
+```ts
+const pages = syncedModel({ name: "pages", schema, store, shared: ["schema", "traits"] });
+```
+
+The client says it puts shared values back (`shared: true` on every request). The server then sends
+each value of those fields that two or more records in the response hold once, in `shared`, and
+each record names it by index in its envelope's `refs`. The client gives each record its own copy
+before absorbing it, so screens and storage only ever see whole records. A client that never says
+so gets whole records, as before.
+
 ## Tests
 
 `bun test` — 100% of lines and functions, enforced (`bunfig.toml`), so an untested branch fails
